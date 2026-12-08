@@ -1,6 +1,8 @@
 param(
     [string]$Compiler = 'i686-w64-mingw32-clang++.exe',
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'build')
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'build'),
+    # Also build Enable-Split.exe, the older injector. dinput8.dll makes it unnecessary.
+    [switch]$WithInjector
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,10 +24,12 @@ if ($LASTEXITCODE -ne 0) { throw 'The mod DLL failed to build.' }
 & $stripPath --strip-all $modBinary
 if ($LASTEXITCODE -ne 0) { throw 'Could not strip the mod DLL debug information.' }
 
-& $compilerPath @commonFlags -s -municode $loaderSource -lbcrypt -o $loaderBinary
-if ($LASTEXITCODE -ne 0) { throw 'The mod launcher failed to build.' }
+if ($WithInjector) {
+    & $compilerPath @commonFlags -s -municode $loaderSource -lbcrypt -o $loaderBinary
+    if ($LASTEXITCODE -ne 0) { throw 'The mod launcher failed to build.' }
+}
 
-# Wine and Proton: an in-process loader that the game picks up as dinput8.dll.
+# In-process loader that the game picks up as dinput8.dll. Works on Windows, Wine and Proton.
 & $compilerPath @commonFlags -shared '-Wl,--kill-at' $proxySource -o $proxyBinary
 if ($LASTEXITCODE -ne 0) { throw 'The dinput8 loader failed to build.' }
 

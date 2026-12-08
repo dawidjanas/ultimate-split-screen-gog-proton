@@ -54,7 +54,9 @@ override did not take effect or the game does not import dinput8.dll.
 Check with: WINEDEBUG=+loaddll and look for the native dinput8.dll line.
 
 Build on Linux with ./build.sh (needs the i686 llvm-mingw toolchain). Build on
-Windows with build.ps1, which now also produces dinput8.dll.
+Windows with build.ps1. Both produce TCS-Split-Prototype.dll and dinput8.dll, which
+are all the game folder needs. Enable-Split.exe (the older injector) is no longer
+built by default: pass -WithInjector to build.ps1 or set WITH_INJECTOR=1 for build.sh.
 
 GOG install (Windows): copy Enable-Split.exe, TCS-Split-Prototype.dll and
 "Launch Ultimate Split-Screen.bat" into the game folder, next to
