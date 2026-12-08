@@ -13,6 +13,8 @@ $modSource = Join-Path $PSScriptRoot 'split.cpp'
 $modBinary = Join-Path $output 'TCS-Split-Prototype.dll'
 $loaderSource = Join-Path $PSScriptRoot 'attach.cpp'
 $loaderBinary = Join-Path $output 'Enable-Split.exe'
+$proxySource = Join-Path $PSScriptRoot 'proxy.cpp'
+$proxyBinary = Join-Path $output 'dinput8.dll'
 
 & $compilerPath @commonFlags -shared '-Wl,--kill-at' $modSource -o $modBinary
 if ($LASTEXITCODE -ne 0) { throw 'The mod DLL failed to build.' }
@@ -22,3 +24,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not strip the mod DLL debug information.
 
 & $compilerPath @commonFlags -s -municode $loaderSource -lbcrypt -o $loaderBinary
 if ($LASTEXITCODE -ne 0) { throw 'The mod launcher failed to build.' }
+
+# Wine and Proton: an in-process loader that the game picks up as dinput8.dll.
+& $compilerPath @commonFlags -shared '-Wl,--kill-at' $proxySource -o $proxyBinary
+if ($LASTEXITCODE -ne 0) { throw 'The dinput8 loader failed to build.' }
+
+& $stripPath --strip-all $proxyBinary
+if ($LASTEXITCODE -ne 0) { throw 'Could not strip the dinput8 loader debug information.' }

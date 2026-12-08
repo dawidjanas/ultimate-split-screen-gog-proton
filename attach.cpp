@@ -13,12 +13,29 @@ namespace {
 constexpr wchar_t game_name[] = L"LEGOStarWarsSaga.exe";
 constexpr wchar_t dll_name[] = L"TCS-Split-Prototype.dll";
 constexpr wchar_t release_name[] = L"Ultimate Split-Screen";
-// Steam app 32440, build 1017673. The DLL uses addresses from this executable.
-constexpr unsigned char supported_sha256[] = {
-    0x08, 0x56, 0x88, 0xe7, 0x35, 0x61, 0xc6, 0x1f, 0x46, 0x19, 0xfc, 0xf1, 0xf3, 0x00, 0x6c, 0x56,
-    0x42, 0x5c, 0xa3, 0x65, 0xe8, 0x0e, 0xa5, 0xfc, 0x01, 0x75, 0xba, 0xb3, 0x34, 0xce, 0xc6, 0x71,
+// The DLL patches fixed addresses, so only known executables are accepted here. The DLL
+// still verifies every patched instruction in memory before it installs a hook.
+struct Build {
+    const wchar_t* name;
+    unsigned char sha256[32];
+    // A DRM-free executable can be started straight from its own folder.
+    // The Steam executable has to be started through Steam.
+    bool direct_launch;
+    // The GOG executable keeps its zero-initialised data 0x20 bytes above the Steam build's.
+    uintptr_t data_shift;
 };
-constexpr LONGLONG supported_size = 5472256;
+constexpr Build builds[] = {
+    {L"Steam build 1017673 (app 32440)",
+     {0x08, 0x56, 0x88, 0xe7, 0x35, 0x61, 0xc6, 0x1f, 0x46, 0x19, 0xfc, 0xf1, 0xf3, 0x00, 0x6c, 0x56,
+      0x42, 0x5c, 0xa3, 0x65, 0xe8, 0x0e, 0xa5, 0xfc, 0x01, 0x75, 0xba, 0xb3, 0x34, 0xce, 0xc6, 0x71},
+     false, 0},
+    {L"GOG",
+     {0x23, 0x9f, 0x6c, 0x09, 0xb7, 0x3e, 0x57, 0x64, 0xce, 0xd7, 0x46, 0x9f, 0x15, 0x8b, 0x62, 0x1f,
+      0xf3, 0x4c, 0x99, 0x84, 0xb5, 0xb0, 0xa8, 0x50, 0xfe, 0x77, 0x24, 0x8a, 0xdd, 0x25, 0x91, 0x13},
+     true, 0x20},
+};
+// Sanity limit before hashing a file. The game executable is about 5 MB.
+constexpr LONGLONG max_executable_size = 64 * 1024 * 1024;
 constexpr wchar_t steam_launch_url[] = L"steam://rungameid/32440";
 constexpr ULONGLONG startup_timeout_ms = 120'000;
 // Read these only after checking the executable hash.
@@ -38,31 +55,61 @@ int fail(const wchar_t* message) {
     return 1;
 }
 
-bool supported_executable(HANDLE game) {
-    wchar_t path[32768];
-    DWORD path_size = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
-    if (!QueryFullProcessImageNameW(game, 0, path, &path_size)) return false;
+// Returns the matching entry of `builds` for the executable at `path`, or null.
+const Build* identify_build(const wchar_t* path) {
     Handle file{CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     LARGE_INTEGER size{};
     if (file.value == INVALID_HANDLE_VALUE || !GetFileSizeEx(file.value, &size)
-        || size.QuadPart != supported_size) return false;
+        || size.QuadPart <= 0 || size.QuadPart > max_executable_size) return nullptr;
     Handle mapping{CreateFileMappingW(file.value, nullptr, PAGE_READONLY, 0, 0, nullptr)};
-    if (!mapping.value) return false;
+    if (!mapping.value) return nullptr;
     auto* bytes = static_cast<unsigned char*>(MapViewOfFile(mapping.value, FILE_MAP_READ, 0, 0, 0));
-    if (!bytes) return false;
+    if (!bytes) return nullptr;
 
     BCRYPT_ALG_HANDLE sha256 = nullptr;
-    unsigned char actual[sizeof(supported_sha256)];
-    bool matches = false;
+    unsigned char actual[32];
+    const Build* match = nullptr;
     if (BCryptOpenAlgorithmProvider(&sha256, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
         const auto status = BCryptHash(sha256, nullptr, 0, bytes, static_cast<ULONG>(size.QuadPart),
                                        actual, static_cast<ULONG>(sizeof(actual)));
-        matches = status >= 0 && std::memcmp(actual, supported_sha256, sizeof(actual)) == 0;
+        if (status >= 0) {
+            for (const auto& build : builds) {
+                if (std::memcmp(actual, build.sha256, sizeof(actual)) == 0) match = &build;
+            }
+        }
         BCryptCloseAlgorithmProvider(sha256, 0);
     }
     UnmapViewOfFile(bytes);
-    return matches;
+    return match;
+}
+
+const Build* running_build(HANDLE game) {
+    wchar_t path[32768];
+    DWORD path_size = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    if (!QueryFullProcessImageNameW(game, 0, path, &path_size)) return nullptr;
+    return identify_build(path);
+}
+
+// Folder that holds this launcher, with a trailing backslash. Empty if it cannot be found.
+std::wstring launcher_folder() {
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {};
+    return std::wstring(path, wcsrchr(path, L'\\') + 1);
+}
+
+bool start_local_game(const std::wstring& game_path, const std::wstring& folder) {
+    std::wstring command = L"\"" + game_path + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    // The game loads its data relative to its own folder, so start it from there.
+    if (!CreateProcessW(game_path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        folder.c_str(), &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
 }
 
 struct GameProcess {
@@ -94,16 +141,16 @@ GameProcess wait_for_game(ULONGLONG deadline) {
     return {};
 }
 
-bool wait_for_renderer(HANDLE game, DWORD pid, ULONGLONG deadline) {
+bool wait_for_renderer(HANDLE game, DWORD pid, uintptr_t data_shift, ULONGLONG deadline) {
     do {
         if (WaitForSingleObject(game, 0) != WAIT_TIMEOUT) return false;
 
         HWND window = nullptr;
         uintptr_t device = 0;
         DWORD window_pid = 0;
-        if (ReadProcessMemory(game, reinterpret_cast<const void*>(game_window_address),
+        if (ReadProcessMemory(game, reinterpret_cast<const void*>(game_window_address + data_shift),
                               &window, sizeof(window), nullptr)
-            && ReadProcessMemory(game, reinterpret_cast<const void*>(game_device_address),
+            && ReadProcessMemory(game, reinterpret_cast<const void*>(game_device_address + data_shift),
                                  &device, sizeof(device), nullptr)
             && device && window && GetWindowThreadProcessId(window, &window_pid)
             && window_pid == pid && IsWindowVisible(window)
@@ -148,16 +195,32 @@ int wmain(int argc, wchar_t** argv) {
     const ULONGLONG deadline = GetTickCount64() + startup_timeout_ms;
     auto target = find_game();
     if (launch && !target.pid && !target.multiple) {
-        std::puts("Starting LEGO Star Wars: The Complete Saga through Steam...");
-        const auto launched = ShellExecuteW(nullptr, L"open", steam_launch_url, nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(launched) <= 32)
-            return fail(L"Could not open the Steam launch link. Install Steam and the game, then try again.");
+        // A game executable beside this launcher (the GOG layout) is started directly.
+        const std::wstring folder = launcher_folder();
+        const std::wstring local_game = folder + game_name;
+        const bool local_exists = !folder.empty()
+            && GetFileAttributesW(local_game.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const Build* local_build = local_exists ? identify_build(local_game.c_str()) : nullptr;
+        if (local_exists && !local_build) {
+            return fail(L"LEGOStarWarsSaga.exe in this folder is not a supported build.\n"
+                        L"Use the unmodified GOG executable or Steam build 1017673.");
+        }
+        if (local_build && local_build->direct_launch) {
+            std::puts("Starting LEGO Star Wars: The Complete Saga from this folder...");
+            if (!start_local_game(local_game, folder))
+                return fail(L"Could not start LEGOStarWarsSaga.exe from this folder.");
+        } else {
+            std::puts("Starting LEGO Star Wars: The Complete Saga through Steam...");
+            const auto launched = ShellExecuteW(nullptr, L"open", steam_launch_url, nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(launched) <= 32)
+                return fail(L"Could not open the Steam launch link. Install Steam and the game, then try again.");
+        }
         target = wait_for_game(deadline);
     }
     if (target.multiple) return fail(L"More than one copy of the game is open. Leave one running and try again.");
     if (!target.pid) {
-        return fail(launch ? L"Timed out waiting for the game. Check Steam, then try again."
-                           : L"Start the game through Steam or use Launch Ultimate Split-Screen.bat.");
+        return fail(launch ? L"Timed out waiting for the game. Check the game, then try again."
+                           : L"Start the game first, or use Launch Ultimate Split-Screen.bat.");
     }
     const DWORD pid = target.pid;
     if (module_address(pid, dll_name)) {
@@ -166,17 +229,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     Handle game{OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION
                            | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid)};
-    if (!game.value) return fail(L"Could not access the game. Run Steam and Enable-Split.exe as the same Windows user.");
-    if (!supported_executable(game.value)) {
-        return fail(L"This release requires the unmodified Steam PC executable from build 1017673.");
+    if (!game.value) return fail(L"Could not access the game. Run the game and Enable-Split.exe as the same Windows user.");
+    const Build* build = running_build(game.value);
+    if (!build) {
+        return fail(L"This LEGOStarWarsSaga.exe is not a supported build.\n"
+                    L"Use the unmodified GOG executable or Steam build 1017673.");
     }
-    if (launch && !wait_for_renderer(game.value, pid, deadline)) {
-        return fail(L"The game closed or its renderer did not become ready. Check the game, then try again.");
+    if (launch && !wait_for_renderer(game.value, pid, build->data_shift, deadline)) {
+        return fail(L"The game closed or its renderer did not become ready. Check the game, then try again.\n"
+                    L"If it keeps happening, this executable may use a different memory layout.");
     }
     wchar_t path[MAX_PATH];
-    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return fail(L"Extract the mod to a folder with a shorter path and try again.");
-    std::wstring dll(path, wcsrchr(path, L'\\') + 1);
+    std::wstring dll = launcher_folder();
+    if (dll.empty()) return fail(L"Extract the mod to a folder with a shorter path and try again.");
     dll += dll_name;
     HMODULE inspection = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     if (!inspection) return fail(L"Keep TCS-Split-Prototype.dll next to Enable-Split.exe in the extracted folder.");

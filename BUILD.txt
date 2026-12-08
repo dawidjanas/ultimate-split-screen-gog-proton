@@ -19,12 +19,44 @@ Keep both files together. The included BAT runs Enable-Split.exe --launch
 from the same folder to start the game through Steam and enable the mod.
 No game files are needed to compile the mod.
 
-Supported game executable
+Supported game executables (Filename: LEGOStarWarsSaga.exe)
 
-    Steam app: 32440
-    Steam build: 1017673
-    Filename: LEGOStarWarsSaga.exe
+    Steam, app 32440, build 1017673
     SHA-256: 085688e73561c61f4619fcf1f3006c56425ca365e80ea5fc0175bab334cec671
 
+    GOG
+    SHA-256: 239f6c09b73e5764ced7469f158b621ff34c9984b5b0a850fe77248add259113
+
+The GOG executable has the same code as the Steam build, but its zero-initialised
+data (addresses from 0x855000 up) sits 0x20 bytes higher. The DLL reads the
+DirectInput keyboard address from the game's code at 0x6da109 to tell the two
+layouts apart, moves every such address to match, and checks several more
+instructions against the shifted addresses before it patches anything.
+
 The loader hashes the executable on disk. The DLL also checks the
-expected code and menu entries in memory before installing its hooks.
+expected code and menu entries in memory before installing its hooks, and
+writes every check that fails to %TEMP%\TCS-Split-Prototype.log.
+
+Wine / Proton (dinput8 loader)
+
+Enable-Split.exe injects from outside the game, which needs cross-process APIs
+that Wine and Proton may not support. dinput8.dll (built from proxy.cpp) loads
+inside the game instead:
+
+  1. Put dinput8.dll and TCS-Split-Prototype.dll next to LEGOStarWarsSaga.exe.
+  2. Set the DLL override dinput8=n,b for the game's prefix (winecfg
+     Libraries tab, Lutris/Heroic/Bottles DLL overrides, or the launch option
+     WINEDLLOVERRIDES="dinput8=n,b" %command%). Do not run "winetricks dinput8".
+  3. Start the game normally. Do not run Enable-Split.exe.
+
+TCS-Split-Prototype.log is written beside the DLLs. If it never appears, the
+override did not take effect or the game does not import dinput8.dll.
+Check with: WINEDEBUG=+loaddll and look for the native dinput8.dll line.
+
+Build on Linux with ./build.sh (needs the i686 llvm-mingw toolchain). Build on
+Windows with build.ps1, which now also produces dinput8.dll.
+
+GOG install (Windows): copy Enable-Split.exe, TCS-Split-Prototype.dll and
+"Launch Ultimate Split-Screen.bat" into the game folder, next to
+LEGOStarWarsSaga.exe, and run the BAT. The loader starts the game from that
+folder. If the game is already running, run Enable-Split.exe without arguments.

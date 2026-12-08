@@ -12,17 +12,64 @@
 #include <vector>
 
 namespace {
+// True if every byte in [address, address + size) is committed, readable memory. An executable
+// with a different layout may not map an address that this build uses.
+bool readable(uintptr_t address, size_t size) {
+    const uintptr_t end = address + size;
+    while (address < end) {
+        MEMORY_BASIC_INFORMATION info;
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info))) return false;
+        if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        address = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+    }
+    return true;
+}
+
+// The GOG executable has the same code as Steam build 1017673, but its zero-initialised data
+// (everything from 0x855000 up) sits 0x20 bytes higher. Code and initialised data are unchanged.
+// Addresses in this file are written as in the Steam build, and global() moves them to the
+// executable that is running.
+constexpr uintptr_t bss_start = 0x855000;
+constexpr uintptr_t gog_data_shift = 0x20;
+// The push of the DirectInput keyboard's address at 0x6da108 tells the two layouts apart.
+constexpr uintptr_t layout_probe = 0x6da109;
+constexpr uintptr_t steam_keyboard = 0x29765a4;
+
+bool data_layout_known = false;
+
+uintptr_t detect_data_shift() {
+    if (!readable(layout_probe, sizeof(uint32_t))) return 0;
+    const uint32_t keyboard = *reinterpret_cast<const uint32_t*>(layout_probe);
+    if (keyboard == steam_keyboard) {
+        data_layout_known = true;
+        return 0;
+    }
+    if (keyboard == steam_keyboard + gog_data_shift) {
+        data_layout_known = true;
+        return gog_data_shift;
+    }
+    return 0;
+}
+
+const uintptr_t data_shift = detect_data_shift();
+
+uintptr_t global(uintptr_t steam_address) {
+    return steam_address >= bss_start ? steam_address + data_shift : steam_address;
+}
+
 // Steam app 32440, build 1017673. Addresses were checked in the live x86 image.
+// EnableSplit verifies every patched site in memory (and logs each one that differs) before it
+// installs any hook, so an executable with a different layout is refused instead of patched.
 constexpr uintptr_t render_call = 0x49356b;
 constexpr uintptr_t input_angle = 0x54b3d0;
 constexpr uintptr_t scene_loop = 0x60b1d4;
-constexpr uintptr_t scene_count = 0x95fbb8;
-constexpr uintptr_t scene_array = 0x9640f0;
-constexpr uintptr_t camera_pointer = 0x925164;
-constexpr uintptr_t player_array = 0x93d7f0;
+const uintptr_t scene_count = global(0x95fbb8);
+const uintptr_t scene_array = global(0x9640f0);
+const uintptr_t camera_pointer = global(0x925164);
+const uintptr_t player_array = global(0x93d7f0);
 constexpr uintptr_t world_pointer = 0x802c54;
-constexpr uintptr_t object_count = 0x93d500;
-constexpr uintptr_t object_array = 0x93d504;
+const uintptr_t object_count = global(0x93d500);
+const uintptr_t object_array = global(0x93d504);
 constexpr uintptr_t automatic_dropout = 0x4288f9;
 constexpr uintptr_t pickup_camera_load = 0x56f345;
 constexpr uintptr_t force_target_clip = 0x468d20;
@@ -34,13 +81,13 @@ constexpr size_t object_size = 0x10d8;
 constexpr size_t max_objects = 64;
 constexpr size_t room_visibility = 0x2991;
 constexpr size_t model_draw_result = 0x288;
-constexpr uintptr_t frame_time = 0x925018;
-constexpr uintptr_t paused = 0x93b328;
+const uintptr_t frame_time = global(0x925018);
+const uintptr_t paused = global(0x93b328);
 constexpr uintptr_t menu_depth = 0x800944;
-constexpr uintptr_t first_menu_index = 0x921454;
-constexpr uintptr_t graphics_backend = 0x29765c8;
-constexpr uintptr_t game_window = 0x924864;
-constexpr uintptr_t game_keyboard = 0x29765a4;
+const uintptr_t first_menu_index = global(0x921454);
+const uintptr_t graphics_backend = global(0x29765c8);
+const uintptr_t game_window = global(0x924864);
+const uintptr_t game_keyboard = global(0x29765a4);
 constexpr uintptr_t keyboard_cooperative_call = 0x6da138;
 constexpr size_t menu_size = 0xe0;
 constexpr int stranger_customizer_index = 43; // Menu ID 12 in the Steam menu table.
@@ -124,17 +171,40 @@ template<class T> const T& member(const void* object, unsigned offset) {
 }
 template<class Fn> Fn fn(uintptr_t address) { return reinterpret_cast<Fn>(address); }
 
+char log_anchor = 0;
+
+// The log goes beside this DLL, which is easy to find from Linux. The Windows temp folder is the
+// fallback when that folder cannot be written.
 void log(const char* message) {
-    wchar_t folder[MAX_PATH];
-    DWORD length = GetTempPathW(MAX_PATH, folder);
-    if (!length || length + 32 >= MAX_PATH) return;
-    wcscat(folder, L"TCS-Split-Prototype.log");
-    HANDLE file = CreateFileW(folder, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
+    constexpr wchar_t log_name[] = L"TCS-Split-Prototype.log";
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HMODULE self = nullptr;
+    wchar_t path[MAX_PATH];
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&log_anchor), &self)) {
+        const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+        const wchar_t* slash = length && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+        if (slash && static_cast<size_t>(slash - path) + 1 + sizeof(log_name) / sizeof(log_name[0]) < MAX_PATH) {
+            wcscpy(path + (slash - path) + 1, log_name);
+            file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        wchar_t folder[MAX_PATH];
+        DWORD length = GetTempPathW(MAX_PATH, folder);
+        if (!length || length + 32 >= MAX_PATH) return;
+        wcscat(folder, log_name);
+        file = CreateFileW(folder, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+    }
+    // The proxy loader writes to the same file, so every line says which process wrote it.
+    char line[512];
+    const int size = std::snprintf(line, sizeof(line), "[%lu] %s\r\n", GetCurrentProcessId(), message);
     DWORD written;
-    WriteFile(file, message, static_cast<DWORD>(strlen(message)), &written, nullptr);
-    WriteFile(file, "\r\n", 2, &written, nullptr);
+    if (size > 0) WriteFile(file, line, static_cast<DWORD>(std::min<size_t>(static_cast<size_t>(size), sizeof(line) - 1)),
+                            &written, nullptr);
     CloseHandle(file);
 }
 
@@ -149,10 +219,10 @@ bool both_players_joined() {
 }
 
 bool local_free_roam(const void* world) {
-    if (!world || at<int>(0x951288)) return false;
+    if (!world || at<int>(global(0x951288))) return false;
     const void* level = member<const void*>(world, 0x128);
-    if (!level || level == at<void*>(0x951b88) || level == at<void*>(0x951b98)
-        || level == at<void*>(0x951b9c) || (member<unsigned>(level, 0x64) & 0x400))
+    if (!level || level == at<void*>(global(0x951b88)) || level == at<void*>(global(0x951b98))
+        || level == at<void*>(global(0x951b9c)) || (member<unsigned>(level, 0x64) & 0x400))
         return false;
     return both_players_joined();
 }
@@ -166,8 +236,8 @@ bool stranger_customizer_open() {
 }
 
 bool eligible(const void* world) {
-    return local_free_roam(world) && !at<int>(0x951be0) && !at<void*>(0x951c34)
-        && !at<int>(0x855de0) && at<float>(0x950678) == 1.0f
+    return local_free_roam(world) && !at<int>(global(0x951be0)) && !at<void*>(global(0x951c34))
+        && !at<int>(global(0x855de0)) && at<float>(global(0x950678)) == 1.0f
         && at<Camera*>(camera_pointer) && !stranger_customizer_open();
 }
 
@@ -428,7 +498,7 @@ extern "C" __attribute__((naked)) void OffscreenBoltEntry() {
                  "1: movb $0, 0x38(%ebp); 2: mov $0x581e1e, %eax; jmp *%eax");
 }
 
-constexpr uintptr_t part_array = 0x291f664;
+const uintptr_t part_array = global(0x291f664);
 constexpr int part_size = 0x220;
 const unsigned char* first_parts;
 std::vector<unsigned char> first_parts_visible;
@@ -518,7 +588,7 @@ Camera make_view(Camera camera, int slot, const D3DSURFACE_DESC& desc, LONG heig
         // A long overhead test preserves the original framing even in tall interiors.
         Vec overhead{0.0f, 30.0f, 0.0f};
         Vec probe_origin = aim;
-        follow.open_air = at<void*>(0x292fc68) && !terrain_cast(&probe_origin, &overhead, 0.1f, 0);
+        follow.open_air = at<void*>(global(0x292fc68)) && !terrain_cast(&probe_origin, &overhead, 0.1f, 0);
         if (!follow.checked_roof) follow.open_air_blend = follow.open_air ? 1.0f : 0.0f;
         follow.checked_roof = true;
         follow.roof_check_timer = 0.12f;
@@ -683,8 +753,8 @@ void __cdecl TransformPanelModel(Matrix* output, Matrix* model, Matrix* camera) 
     if (adjust_panel_model) {
         const auto& projection = at<Matrix>(0x80b748);
         const float px = projection.m[0][0], py = projection.m[1][1];
-        const float native_x = px * at<float>(0x87b938);
-        const float native_y = py * at<float>(0x87b998);
+        const float native_x = px * at<float>(global(0x87b938));
+        const float native_y = py * at<float>(global(0x87b998));
         if (native_x > 0.0f && native_y > 0.0f) {
             // Convert model coordinates through the actual native panel camera.
             // The stock widescreen panel's calibration defines the model size.
@@ -876,7 +946,7 @@ struct GameMessage {
 };
 static_assert(sizeof(GameMessage) == 0x114 && offsetof(GameMessage, owner) == 0xfd
               && offsetof(GameMessage, scale_current) == 0xb8 && offsetof(GameMessage, update) == 0x108);
-constexpr uintptr_t game_messages = 0x947bc0;
+const uintptr_t game_messages = global(0x947bc0);
 constexpr size_t game_message_count = 128;
 
 bool stud_message(const GameMessage& message) {
@@ -885,7 +955,7 @@ bool stud_message(const GameMessage& message) {
 
 bool stud_model(const void* special) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(special);
-    constexpr uintptr_t first_special = game_messages + 0xe8;
+    const uintptr_t first_special = game_messages + 0xe8;
     if (!split_panel() || address < first_special) return false;
     const uintptr_t offset = address - first_special;
     return offset < game_message_count * sizeof(GameMessage) && offset % sizeof(GameMessage) == 0
@@ -1071,9 +1141,9 @@ int __cdecl PresentOrCapture(int mode, int flags) {
 void flush_first_view() {
     // The engine shares its static display lists between cameras. Finish the
     // first view and recycle those lists before submitting the second view.
-    auto& wind_tick = at<uint32_t>(0x97390c);
-    auto& shader_time = at<float>(0x2857274);
-    auto& frame_callback = at<void*>(0x2854ce4);
+    auto& wind_tick = at<uint32_t>(global(0x97390c));
+    auto& shader_time = at<float>(global(0x2857274));
+    auto& frame_callback = at<void*>(global(0x2854ce4));
     const uint32_t saved_wind_tick = wind_tick;
     const float saved_shader_time = shader_time;
     void* saved_frame_callback = frame_callback;
@@ -1261,6 +1331,7 @@ bool patch_branch(uintptr_t from, uintptr_t to, unsigned char opcode) {
 }
 
 bool call_matches(uintptr_t from, uintptr_t to) {
+    if (!readable(from, 5)) return false;
     unsigned char expected[5];
     make_branch(expected, from, to, 0xe8);
     return std::memcmp(reinterpret_cast<void*>(from), expected, 5) == 0;
@@ -1269,7 +1340,7 @@ bool call_matches(uintptr_t from, uintptr_t to) {
 struct CallHook { uintptr_t site, original, replacement; };
 
 enum class DisplayMode { Fullscreen, Windowed, Borderless };
-constexpr uintptr_t video_options = 0x921d04;
+const uintptr_t video_options = global(0x921d04);
 constexpr uintptr_t menu_sound = 0x800940;
 constexpr int display_mode_row = 4;
 constexpr int video_apply_row = 5;
@@ -1404,8 +1475,8 @@ bool position_display(const DisplayReset& reset, const D3DPRESENT_PARAMETERS& pa
 }
 
 void sync_render_size(const D3DPRESENT_PARAMETERS& parameters) {
-    at<UINT>(0x973900) = parameters.BackBufferWidth;
-    at<UINT>(0x973904) = parameters.BackBufferHeight;
+    at<UINT>(global(0x973900)) = parameters.BackBufferWidth;
+    at<UINT>(global(0x973904)) = parameters.BackBufferHeight;
     at<UINT>(0x80202c) = parameters.BackBufferWidth / 2;
     at<UINT>(0x802030) = parameters.BackBufferHeight / 2;
 }
@@ -1498,7 +1569,7 @@ void __cdecl DrawDisplayModeRow(void* menu, char* text, int alpha) {
     char row[64];
     std::snprintf(row, sizeof(row), "Display Mode: %s", modes[static_cast<int>(display_selection)]);
     const auto draw = fn<DrawMenuRow>(0x50f740);
-    draw(menu, row, at<uint8_t>(0x921d60));
+    draw(menu, row, at<uint8_t>(global(0x921d60)));
     draw(menu, text, alpha);
 }
 
@@ -1517,9 +1588,9 @@ template<bool Refresh> void __cdecl DrawDisplayDimension(void* menu, char* text,
     const auto desktop = video_menu_desktop;
     char row[96];
     if constexpr (Refresh) {
-        std::snprintf(row, sizeof(row), "%s: %u Hz (Desktop)", at<const char*>(0x297add0), desktop.RefreshRate);
+        std::snprintf(row, sizeof(row), "%s: %u Hz (Desktop)", at<const char*>(global(0x297add0)), desktop.RefreshRate);
     } else {
-        std::snprintf(row, sizeof(row), "%s: %u x %u (Desktop)", at<const char*>(0x297adcc),
+        std::snprintf(row, sizeof(row), "%s: %u x %u (Desktop)", at<const char*>(global(0x297adcc)),
                       desktop.Width, desktop.Height);
     }
     fn<DrawMenuRow>(0x50f740)(menu, row, alpha / 2);
@@ -1573,13 +1644,13 @@ void __cdecl UpdateDisplayMenu(void* menu) {
 }
 
 void __cdecl UpdateDisplayConfirmation(void* menu) {
-    if (!display_confirmation || at<int>(0x921d1c)) {
+    if (!display_confirmation || at<int>(global(0x921d1c))) {
         fn<MenuFn>(0x50f260)(menu);
         return;
     }
     const bool confirmed = member<int>(menu, 0x64) != 0;
     const bool cancel = member<int>(menu, 0x68) != 0;
-    const bool expired = member<float>(menu, 0) >= at<float>(0x921d18);
+    const bool expired = member<float>(menu, 0) >= at<float>(global(0x921d18));
     if (!cancel && !expired && !confirmed) return;
     if (!cancel && !expired && member<int16_t>(menu, 0x0a) == 0) {
         display_confirmation = false;
@@ -1698,38 +1769,128 @@ const CallHook presentation_hooks[] = {
     {0x458359, 0x552d10, reinterpret_cast<uintptr_t>(HintPanelObject)},
     {0x4583fa, 0x552d10, reinterpret_cast<uintptr_t>(HintPanelObject)},
 };
+
+struct ByteCheck {
+    const char* name;
+    uintptr_t address;
+    const unsigned char* bytes;
+    size_t size;
+};
+struct CallSite { uintptr_t site, original; };
+
+void log_mismatch(const char* what, uintptr_t address) {
+    char message[96];
+    std::snprintf(message, sizeof(message), "Mismatch at 0x%08x: %s.", static_cast<unsigned>(address), what);
+    log(message);
+}
+
+bool check_bytes(const ByteCheck& check) {
+    if (readable(check.address, check.size)
+        && std::memcmp(reinterpret_cast<void*>(check.address), check.bytes, check.size) == 0) return true;
+    log_mismatch(check.name, check.address);
+    return false;
+}
+
+bool check_call(uintptr_t site, uintptr_t original) {
+    if (call_matches(site, original)) return true;
+    char what[64];
+    std::snprintf(what, sizeof(what), "expected a call to 0x%08x", static_cast<unsigned>(original));
+    log_mismatch(what, site);
+    return false;
+}
+
+// An instruction whose 32-bit operand is a data address, at `site`, must hold the address that
+// this layout puts the variable at.
+bool check_data_reference(const char* name, uintptr_t site, uintptr_t steam_address, uintptr_t extra = 0) {
+    if (readable(site, sizeof(uint32_t))
+        && *reinterpret_cast<const uint32_t*>(site) == global(steam_address) + extra) return true;
+    log_mismatch(name, site);
+    return false;
+}
+
+// The GOG layout was worked out from its executable, so tie several variables to the
+// instructions that use them before anything is patched.
+bool gog_data_matches() {
+    bool matches = true;
+    if (!check_data_reference("graphics device slot", 0x6e4571, 0x29765cc)) matches = false;
+    if (!check_data_reference("DirectInput keyboard load", 0x6da11e, 0x29765a4)) matches = false;
+    if (!check_data_reference("game window load", 0x6da124, 0x924864)) matches = false;
+    if (!check_data_reference("free-roam eligibility flag", 0x492817, 0x951be0)) matches = false;
+    if (!check_data_reference("scene count", 0x60b1b6, 0x95fbb8)) matches = false;
+    if (!check_data_reference("scene array", 0x60b1c5, 0x9640f0, 0x38)) matches = false;
+    if (!check_data_reference("render width", 0x60b1db, 0x973900)) matches = false;
+    return matches;
+}
+
+// Every check runs so that the log lists all of the differences, not just the first.
+bool game_code_matches() {
+    if (reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000) {
+        log("The game executable is not loaded at 0x400000.");
+        return false;
+    }
+    if (!data_layout_known) {
+        log_mismatch("the DirectInput keyboard address is neither the Steam nor the GOG one", layout_probe);
+        return false;
+    }
+    const ByteCheck byte_checks[] = {
+        {"render call", render_call, render_bytes, sizeof(render_bytes)},
+        {"player input angle", input_angle, angle_bytes, sizeof(angle_bytes)},
+        {"scene loop", scene_loop, scene_bytes, sizeof(scene_bytes)},
+        {"automatic dropout", automatic_dropout, dropout_bytes, sizeof(dropout_bytes)},
+        {"pickup camera load", pickup_camera_load, pickup_camera_bytes, sizeof(pickup_camera_bytes)},
+        {"sustained Force clip", sustain_force_clip, sustain_force_bytes, sizeof(sustain_force_bytes)},
+        {"offscreen bolt", offscreen_bolt, offscreen_bolt_bytes, sizeof(offscreen_bolt_bytes)},
+        {"player trigger node", player_trigger_node, player_node_bytes, sizeof(player_node_bytes)},
+        {"player trigger area", player_trigger_area, player_trigger_bytes, sizeof(player_trigger_bytes)},
+        {"keyboard cooperative call", keyboard_cooperative_call, keyboard_cooperative_bytes,
+         sizeof(keyboard_cooperative_bytes)},
+    };
+    const CallSite call_sites[] = {
+        {0x492832, 0x42df70}, {0x4928d2, 0x589f80}, {0x4928d7, 0x4b1ab0}, {0x60b513, 0x5decd0},
+        {0x60b56e, 0x6d9610}, {0x60b57a, 0x6dfd40}, {0x43590a, 0x415770}, {0x4b6f1a, 0x415770},
+        {0x49257d, 0x55d1e0}, {force_target_clip, 0x5d6620}, {0x41ecc2, 0x4a4ce0}, {0x41ed49, 0x4a4ce0},
+        {0x41f5ed, 0x4a4ce0}, {0x4a4ebf, 0x5b5700}, {0x4a4f95, 0x5b5700}, {0x492882, 0x64f5d0},
+        {0x64f751, 0x64ac90},
+    };
+    bool matches = true;
+    for (const auto& check : byte_checks) {
+        if (!check_bytes(check)) matches = false;
+    }
+    for (const auto& call : call_sites) {
+        if (!check_call(call.site, call.original)) matches = false;
+    }
+    if (data_shift && !gog_data_matches()) matches = false;
+    return matches;
+}
+
+bool presentation_code_matches() {
+    bool matches = true;
+    for (const auto& hook : presentation_hooks) {
+        if (!check_call(hook.site, hook.original)) matches = false;
+    }
+    return matches;
+}
+}
+
+// Reports whether this executable has the code the mod patches. It changes nothing in the game.
+extern "C" __declspec(dllexport) DWORD WINAPI CheckGameCode(void*) {
+    const bool core = game_code_matches();
+    const bool presentation = presentation_code_matches();
+    return core && presentation ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI EnableSplit(void*) {
-    if (reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000
-        || std::memcmp(reinterpret_cast<void*>(render_call), render_bytes, sizeof(render_bytes))
-        || std::memcmp(reinterpret_cast<void*>(input_angle), angle_bytes, sizeof(angle_bytes))
-        || std::memcmp(reinterpret_cast<void*>(scene_loop), scene_bytes, sizeof(scene_bytes))
-        || std::memcmp(reinterpret_cast<void*>(automatic_dropout), dropout_bytes, sizeof(dropout_bytes))
-        || std::memcmp(reinterpret_cast<void*>(pickup_camera_load), pickup_camera_bytes, sizeof(pickup_camera_bytes))
-        || std::memcmp(reinterpret_cast<void*>(sustain_force_clip), sustain_force_bytes, sizeof(sustain_force_bytes))
-        || std::memcmp(reinterpret_cast<void*>(offscreen_bolt), offscreen_bolt_bytes, sizeof(offscreen_bolt_bytes))
-        || std::memcmp(reinterpret_cast<void*>(player_trigger_node), player_node_bytes, sizeof(player_node_bytes))
-        || std::memcmp(reinterpret_cast<void*>(player_trigger_area), player_trigger_bytes, sizeof(player_trigger_bytes))
-        || std::memcmp(reinterpret_cast<void*>(keyboard_cooperative_call), keyboard_cooperative_bytes,
-                       sizeof(keyboard_cooperative_bytes))
-        || !call_matches(0x492832, 0x42df70) || !call_matches(0x4928d2, 0x589f80)
-        || !call_matches(0x4928d7, 0x4b1ab0) || !call_matches(0x60b513, 0x5decd0)
-        || !call_matches(0x60b56e, 0x6d9610) || !call_matches(0x60b57a, 0x6dfd40)
-        || !call_matches(0x43590a, 0x415770) || !call_matches(0x4b6f1a, 0x415770)
-        || !call_matches(0x49257d, 0x55d1e0) || !call_matches(force_target_clip, 0x5d6620)
-        || !call_matches(0x41ecc2, 0x4a4ce0) || !call_matches(0x41ed49, 0x4a4ce0)
-        || !call_matches(0x41f5ed, 0x4a4ce0) || !call_matches(0x4a4ebf, 0x5b5700)
-        || !call_matches(0x4a4f95, 0x5b5700) || !call_matches(0x492882, 0x64f5d0)
-        || !call_matches(0x64f751, 0x64ac90)) {
+    log("EnableSplit called.");
+    log(!data_layout_known ? "Data layout: unknown."
+                           : data_shift ? "Data layout: GOG build (zero-initialised data is 0x20 higher)."
+                                        : "Data layout: Steam build.");
+    if (!game_code_matches()) {
         log("Unsupported or already modified game code.");
         return 0;
     }
-    for (const auto& hook : presentation_hooks) {
-        if (!call_matches(hook.site, hook.original)) {
-            log("Unsupported or already modified HUD or room renderer code.");
-            return 0;
-        }
+    if (!presentation_code_matches()) {
+        log("Unsupported or already modified HUD or room renderer code.");
+        return 0;
     }
     auto* trampoline = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!trampoline) return 0;
