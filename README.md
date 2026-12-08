@@ -79,7 +79,7 @@ To confirm your executable imports DirectInput 8: `strings -a LEGOStarWarsSaga.e
 
 ## Notes and limits
 
-- Upstream playtesting covered the first level and Cantina interactions. Full-game stability is unverified.
+- Upstream playtesting covered the first level and Cantina interactions. Here I tested whole first movie and Cantina and not bugs has been identified so far
 - `Enable-Split.exe` is still in the source tree for Windows and is built with `-WithInjector` (`build.ps1`) or `WITH_INJECTOR=1` (`build.sh`). Its renderer wait also uses the per-build data shift.
 - This fork changes source files only. No game files or upstream release binaries are distributed.
 
