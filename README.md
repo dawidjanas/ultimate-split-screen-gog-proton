@@ -1,53 +1,88 @@
-# Ultimate Split-Screen — v0.1.1 source
+# Ultimate Split-Screen: GOG and Proton fork
 
-Full source for the Windows Steam mod for LEGO Star Wars: The Complete Saga.
-Published for review of the [Nexus release](https://www.nexusmods.com/legostarwarsthecompletesaga/mods/221).
+Local two-player split-screen for **LEGO Star Wars: The Complete Saga**, now working with the **GOG** version of the game and with **Wine / Proton** on Linux.
 
-The two C++ files, build script, launcher BAT and runtime notices are copied unchanged from the uploaded v0.1.1 archive. The source is laid out at the repository root so it can be built directly after cloning or extracting GitHub's source ZIP.
+This is a fork of [JaBoyAlex/ultimate-split-screen](https://github.com/JaBoyAlex/ultimate-split-screen) (v0.1.1), which only accepted the Steam build and started the mod from a separate injector program. This fork adds GOG support and replaces the injector with a `dinput8.dll` proxy that loads the mod from inside the game, so nothing has to reach into the game process from outside.
 
-## Build
+## What this fork changes
 
-The original release build instructions are in [BUILD.txt](BUILD.txt). No game files are needed to compile.
+| Area | Upstream | This fork |
+| --- | --- | --- |
+| Supported executables | Steam build 1017673 only | Steam build 1017673 **and the GOG executable** (see below) |
+| How the mod starts | `Enable-Split.exe` injects the DLL from outside | **`dinput8.dll` proxy** loads it from inside the game |
+| Wine / Proton | Unverified | Works with a DLL override (confirmed with the GOG exe under Wine) |
+| Log file | `%TEMP%\TCS-Split-Prototype.log` | Written **next to the DLLs** (falls back to the temp folder) |
+| Build | `build.ps1` | `build.ps1` and `build.sh` (Linux) |
+| `Enable-Split.exe` | Always built | Optional (`-WithInjector` / `WITH_INJECTOR=1`) |
 
-1. On 64-bit Windows, download `llvm-mingw-20260908-ucrt-x86_64.zip` from the [official LLVM-MinGW 20260908 release](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260908). This is the release toolchain: Clang 23.1.1, LLVM commit `6dfe1677ab8dffbc6ec13d53a1e0215d75147689`.
-2. Extract that toolchain, for example to `C:\llvm-mingw`. Its `bin` folder must contain both `i686-w64-mingw32-clang++.exe` and `llvm-strip.exe`.
-3. Clone this repository or use Code > Download ZIP and extract it. Open PowerShell in the folder containing `build.ps1`, `attach.cpp`, and `split.cpp`.
-4. Run:
+Supported game executables (`LEGOStarWarsSaga.exe`):
 
-```powershell
-.\build.ps1 -Compiler 'C:\llvm-mingw\bin\i686-w64-mingw32-clang++.exe'
+| Version | SHA-256 |
+| --- | --- |
+| Steam, app 32440, build 1017673 | `085688e73561c61f4619fcf1f3006c56425ca365e80ea5fc0175bab334cec671` |
+| GOG | `239f6c09b73e5764ced7469f158b621ff34c9984b5b0a850fe77248add259113` |
+
+Not verified in this fork: running the Steam build, and running on native Windows. The code paths for both are kept, but they have not been retested.
+
+## How it works
+
+1. **DLL proxy.** The game imports `DINPUT8.dll`. A DLL override (`dinput8=n,b`, native then builtin) makes the game load the `dinput8.dll` from its own folder first. That file forwards `DirectInput8Create` and the two COM exports to the real `dinput8.dll` in the system directory, so input behaves as before.
+2. **Background thread.** When the proxy loads, it starts a thread that reads the game's code to recognise the data layout, loads `TCS-Split-Prototype.dll`, waits until the game's window and Direct3D device exist, then calls the DLL's `EnableSplit` export. It uses no `OpenProcess`, `ReadProcessMemory` or `CreateRemoteThread`, which are the calls that make the upstream injector unreliable under Wine.
+3. **Checks before patching.** `EnableSplit` verifies about 30 code locations in memory and logs every one that differs (`Mismatch at 0x…`). If anything is off, it refuses to patch rather than risk corrupting the game.
+4. **The GOG fix.** The GOG executable has the same code as the Steam build, but its zero-initialised data (addresses from `0x855000` up) sits **0x20 bytes higher**. The DLL tells the layouts apart by reading the DirectInput keyboard address from the game's code at `0x6da109`, shifts every affected address to match, and cross-checks seven instructions against the shifted addresses before it patches anything.
+
+## How to use it
+
+### Build
+
+You need the i686 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) toolchain (see `BUILD.txt` for the exact release used upstream).
+
+```bash
+./build.sh                       # Linux; pass the compiler path as the first argument if it is not on PATH
 ```
 
-Adjust the compiler path to your extracted folder. The script compiles and strips the x86 DLL and launcher into `build\TCS-Split-Prototype.dll` and `build\Enable-Split.exe`. The compiler includes its required Windows headers and libraries; a separate Visual Studio SDK is unnecessary.
-
-To verify the toolchain ZIP:
-
 ```powershell
-Get-FileHash 'C:\Downloads\llvm-mingw-20260908-ucrt-x86_64.zip' -Algorithm SHA256
+.\build.ps1 -Compiler 'C:\llvm-mingw\bin\i686-w64-mingw32-clang++.exe'    # Windows
 ```
 
-Expected SHA-256: `1bcf74d06b724aeecaa6412ca85f5b26fb1da770e7cdcefa9263c9c5c3ad34b6`.
+Both produce `TCS-Split-Prototype.dll` and `dinput8.dll` in `build/`.
 
-To compare the compiled binaries with the Nexus release:
+### Install
 
-```powershell
-Get-FileHash .\build\Enable-Split.exe, .\build\TCS-Split-Prototype.dll -Algorithm SHA256
-```
+1. Copy `dinput8.dll` and `TCS-Split-Prototype.dll` into the game folder, next to `LEGOStarWarsSaga.exe`.
+2. Set the DLL override `dinput8=n,b` for the game's Wine prefix:
+   - **winecfg:** Libraries tab, add `dinput8`, Edit, choose "Native then Builtin".
+   - **Lutris / Bottles:** add `dinput8` = `n,b` under DLL overrides.
+   - **Heroic:** set the environment variable `WINEDLLOVERRIDES=dinput8=n,b`.
+   - **Steam non-Steam shortcut (Proton):** launch option `WINEDLLOVERRIDES="dinput8=n,b" %command%`.
+   - **Plain Wine:** `WINEDLLOVERRIDES="dinput8=n,b" wine LEGOStarWarsSaga.exe`.
+3. Start the game normally. Do not run `winetricks dinput8`, which would install Microsoft's own copy.
 
-Expected values are in [SHA256SUMS.txt](SHA256SUMS.txt). A rebuild with this toolchain on November 15, 2026 matched both uploaded v0.1.1 binaries byte for byte.
+### Play
 
-## Files and runtime behavior
+Start a level and join Player 2 with the game's normal co-op control (a second controller). Split-screen starts once both players are human-controlled.
 
-- `attach.cpp` builds `Enable-Split.exe`. It locates `LEGOStarWarsSaga.exe`, checks the supported executable's size and SHA-256, then loads the accompanying mod DLL into that running game using Windows process APIs (`OpenProcess`, `VirtualAllocEx`, `WriteProcessMemory`, `CreateRemoteThread` and `LoadLibraryW`) and calls its `EnableSplit` export. `--launch` first starts the game through `steam://rungameid/32440` when needed and waits for its renderer. This loader is why the package contains an EXE.
-- `split.cpp` builds `TCS-Split-Prototype.dll`. It validates expected game instructions and menu entries before applying session memory hooks for two world views, independent third-person cameras, input, visibility, HUD and video settings. It writes diagnostics to `%TEMP%\TCS-Split-Prototype.log`.
-- `build.ps1` contains the complete compiler commands; it builds both files from these two C++ sources with static runtime linkage.
-- `Launch Ultimate Split-Screen.bat` runs the EXE with `--launch`. Copy it beside both rebuilt binaries to use it. The loader accepts the Steam executable (app 32440, build 1017673) and the GOG executable; the accepted SHA-256 hashes are in `BUILD.txt`. Game files are not distributed here.
-- **Wine / Proton:** use `dinput8.dll` instead of `Enable-Split.exe`. Put it and `TCS-Split-Prototype.dll` beside `LEGOStarWarsSaga.exe`, set the DLL override `dinput8=n,b`, and start the game normally. The mod writes `TCS-Split-Prototype.log` into the same folder. Details are in `BUILD.txt`.
-- **GOG:** put `Enable-Split.exe`, `TCS-Split-Prototype.dll` and the BAT in the game folder beside `LEGOStarWarsSaga.exe`. With `--launch`, the loader starts that executable directly from its own folder. Steam still starts through `steam://rungameid/32440`. If the DLL reports `Unsupported or already modified game code.` in `%TEMP%\TCS-Split-Prototype.log`, the lines above it list each patch site that does not match the executable.
-- `LLVM.txt`, `COPYING.MinGW-w64-runtime.txt` and `COPYING.winpthreads.txt` preserve the bundled runtime notices from the release.
+## Troubleshooting
 
-The mod targets Windows. Playtesting covered the first level and Cantina interactions; full-game stability and Proton/Steam Deck compatibility remain unverified.
+The log is `TCS-Split-Prototype.log` in the game folder. Each line starts with the process ID.
+
+| Log line | Meaning |
+| --- | --- |
+| No log file at all | The override did not apply, or the proxy is not in the game folder. Check with `WINEDEBUG=+loaddll` and look for a native `dinput8.dll`. |
+| `dinput8 proxy loaded` | The proxy is running inside the game. |
+| `Data layout: GOG` or `Steam` | The layout was recognised. |
+| `Renderer not ready: …` | The game has not created its window and device yet. The line lists which part is missing. |
+| `Mismatch at 0x…` | That instruction does not match what the mod expects, so this executable is not supported. |
+| `Split-screen enabled` | The mod is active. |
+
+To confirm your executable imports DirectInput 8: `strings -a LEGOStarWarsSaga.exe | grep -i dinput`.
+
+## Notes and limits
+
+- Upstream playtesting covered the first level and Cantina interactions. Full-game stability is unverified.
+- `Enable-Split.exe` is still in the source tree for Windows and is built with `-WithInjector` (`build.ps1`) or `WITH_INJECTOR=1` (`build.sh`). Its renderer wait also uses the per-build data shift.
+- This fork changes source files only. No game files or upstream release binaries are distributed.
 
 ## Credits
 
-Alex directed the project and performed hands-on co-op playtesting. OpenAI Codex generated the implementation and release text under human direction. Thanks to the [OpenSagaDev saga-pc contributors](https://github.com/opensagadev/saga-pc) for the GOG PC decompilation used as a reference while tracing the Steam build. Third-party runtime notices retain their original terms.
+The mod is the work of the upstream author and contributors: Alex directed the project and playtested it, and the implementation was generated by OpenAI Codex under human direction. Thanks to the [OpenSagaDev saga-pc contributors](https://github.com/opensagadev/saga-pc) for the GOG PC decompilation used as a reference. This fork adds GOG support, the Proton-compatible `dinput8.dll` loader and the Linux build script. Third-party runtime notices (`LLVM.txt`, `COPYING.*`) retain their original terms.
